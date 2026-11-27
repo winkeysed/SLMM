@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -192,6 +191,9 @@ inline std::string encodeRune(char32_t code) {
 // поэтому повторять нужно глиф, а не байт.
 inline std::string glyphRun(std::string_view glyph, int cells) {
     std::string result;
+    if (cells <= 0 || glyph.empty()) return result;
+    // Одна аллокация вместо роста строки по одному глифу.
+    result.reserve(glyph.size() * static_cast<std::size_t>(cells));
     for (int index = 0; index < cells; ++index) result += glyph;
     return result;
 }
@@ -269,28 +271,39 @@ inline std::string toUpperAscii(std::string_view text) {
     return result;
 }
 
+inline void appendTwoDigits(std::string& out, int value) {
+    out.push_back(static_cast<char>('0' + value / 10));
+    out.push_back(static_cast<char>('0' + value % 10));
+}
+
 inline std::string formatTime(int milliseconds) {
     const int seconds = std::max(0, milliseconds) / 1000;
-    std::ostringstream result;
-    result << seconds / 60 << ':' << (seconds % 60 < 10 ? "0" : "") << seconds % 60;
-    return result.str();
+    std::string result = std::to_string(seconds / 60);
+    result.push_back(':');
+    appendTwoDigits(result, seconds % 60);
+    return result;
 }
 
 // Время для интерфейса: до часа — `M:SS`, начиная с часа — `H:MM:SS`.
 // Длинные записи не превращаются в «125:40», по которому не видно часов.
+// Форматируется вручную: функция вызывается каждый кадр, а ostringstream
+// на каждый вызов тянет локаль и лишние аллокации.
 inline std::string formatClock(int milliseconds) {
     const int total = std::max(0, milliseconds) / 1000;
     const int hours = total / 3600;
     const int minutes = (total / 60) % 60;
     const int seconds = total % 60;
-    std::ostringstream result;
+    std::string result;
     if (hours > 0) {
-        result << hours << ':' << (minutes < 10 ? "0" : "") << minutes << ':';
+        result = std::to_string(hours);
+        result.push_back(':');
+        appendTwoDigits(result, minutes);
     } else {
-        result << minutes << ':';
+        result = std::to_string(minutes);
     }
-    result << (seconds < 10 ? "0" : "") << seconds;
-    return result.str();
+    result.push_back(':');
+    appendTwoDigits(result, seconds);
+    return result;
 }
 
 namespace detail {
