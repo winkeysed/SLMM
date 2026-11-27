@@ -1,0 +1,49 @@
+// Ресурс версии. От него Windows берёт поля «Компания», «Описание» и прочие в
+// свойствах файла и колонку «Издатель» в проводнике. У окна SmartScreen другой
+// источник: там издатель показывается только из подписи Authenticode, а этот
+// файл ничего не подписывает — он заполняет метаданные самого exe.
+//
+// Значения заданы в version.h, чтобы справка в консоли и свойства файла не
+// расходились. Ключ "More Info" проводник в список свойств не выводит: ссылка
+// остаётся в самом exe и читается через VerQueryValue.
+
+#include <winver.h>
+#include "version.h"
+
+// Иконка файла. windres берёт её рядом с этим файлом, а проводник и панель
+// задач показывают первый ресурс ICON — он же становится иконкой окна консоли
+// в conhost. Соберётся скриптом tools\make_icon.py из icon.svg.
+#define IDI_ICON 101
+
+IDI_ICON ICON "slmm.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION    SLMM_FILE_VERSION
+PRODUCTVERSION SLMM_PRODUCT_VERSION
+FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+FILEFLAGS      0
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        // 0x0409 — английский, 1200 — UTF-8: та же кодировка, что у SetConsoleOutputCP.
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      SLMM_PUBLISHER
+            VALUE "FileDescription",  SLMM_DESCRIPTION
+            VALUE "FileVersion",      SLMM_VERSION_TEXT
+            VALUE "InternalName",     "slmm"
+            VALUE "LegalCopyright",   SLMM_COPYRIGHT
+            VALUE "More Info",        SLMM_REPOSITORY
+            VALUE "OriginalFilename", "slmm.exe"
+            VALUE "ProductName",      SLMM_PRODUCT
+            VALUE "ProductVersion",   SLMM_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
