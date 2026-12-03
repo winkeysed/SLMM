@@ -52,6 +52,9 @@ using Clock = std::chrono::steady_clock;
 
 constexpr int kFrameDelayMs = 60;
 constexpr int kResumeGapMs = 1500;
+// Живые папки проверяются не каждый кадр: файловая система опрашивается раз в
+// секунду, этого хватает, чтобы положенный трек появился на глазах.
+constexpr int kWatchIntervalMs = 1000;
 constexpr int kDemoDurationMs = 275000;
 constexpr int kSaveIntervalSec = 20;
 
@@ -210,8 +213,9 @@ bool containsFold(std::string_view text, std::string_view query) {
 }
 
 // Треки папки: только аудио, по имени файла. Если папки нет, список пустой —
-// на экране вместо названия остаются точки.
-slmm::TrackList scanMusic(const fs::path& directory, Logger& logger) {
+// на экране вместо названия остаются точки. quiet — повторное чтение живой
+// папки: там журнал пишется только при изменении состава.
+slmm::TrackList scanMusic(const fs::path& directory, Logger& logger, bool quiet = false) {
     std::error_code code;
     if (!fs::is_directory(directory, code)) return {};
 
@@ -223,7 +227,7 @@ slmm::TrackList scanMusic(const fs::path& directory, Logger& logger) {
         tracks.push_back(absoluteUtf8(path));
     }
     slmm::sortTracksByFileName(tracks);
-    if (logger.enabled()) {
+    if (!quiet && logger.enabled()) {
         logger.info("треков в " + utf8FromPath(directory) + ": " + std::to_string(tracks.size()));
     }
     return tracks;
@@ -428,22 +432,28 @@ int main() {
 
         // В настройках может стоять и файл, и папка: файл — список из одного трека.
         std::error_code musicCode;
-        slmm::TrackList tracks = fs::is_regular_file(musicDir, musicCode)
-                                     ? slmm::TrackList{absoluteUtf8(musicDir)}
-                                     : scanMusic(musicDir, logger);
+        const bool musicIsFolder = fs::is_directory(musicDir, musicCode);
+        slmm::TrackList tracks;
+        if (fs::is_regular_file(musicDir, musicCode)) tracks.push_back(absoluteUtf8(musicDir));
+        else if (musicIsFolder) tracks = scanMusic(musicDir, logger);
 
         // Очередь переживает перезапуск вместе с внешними треками и становится
         // главным списком: файл и внешний трек лежат в нём на равных. При этом
         // папка музыки проверяется каждый запуск — новый файл дописывается в
         // конец, а не теряется из-за непустой очереди из настроек.
         slmm::Queue queue = config.queue;
-        slmm::addMissingLocalFiles(
-            queue, tracks,
-            [](const std::string& left, const std::string& right) { return slmm::samePath(left, right); },
-            [](const std::string& path) {
-                const slmm::TrackInfo info = slmm::trackInfoFromPath(path);
-                return slmm::localQueueItem(path, info.title, info.artist);
-            });
+        // Один код на запуск и на живое чтение папки: трек, положенный в music
+        // при работающем плеере, добавляется тем же правилом, что и при старте.
+        auto addFolderTracks = [&queue](const slmm::TrackList& found) {
+            return slmm::addMissingLocalFiles(
+                queue, found,
+                [](const std::string& left, const std::string& right) { return slmm::samePath(left, right); },
+                [](const std::string& path) {
+                    const slmm::TrackInfo info = slmm::trackInfoFromPath(path);
+                    return slmm::localQueueItem(path, info.title, info.artist);
+                });
+        };
+        addFolderTracks(tracks);
         for (slmm::QueueItem& item : queue.items()) {
             if (slmm::isLocalItem(item)) {
                 item.state = slmm::DownloadState::Ready;
@@ -671,6 +681,9 @@ int main() {
         // Что загружено сейчас: абсолютный путь трека — ключ и для сохранённого
         // сдвига текста, и для настройки session.track. В демо-режиме трека нет.
         std::string currentTrack;
+        // Аудио текущего трека: по нему ищется текст и видно, что рядом появился
+        // или изменился LRC. У внешнего трека и в демо-режиме файла нет.
+        fs::path loadedAudio;
         std::string offsetKey;
         fs::path lyricsPath;
         bool lyricsExist = false;
@@ -705,6 +718,37 @@ int main() {
                         (lyrics.hasOffset ? ", offset " + std::to_string(lyrics.offset) : std::string()));
         };
 
+        // Отпечаток файлов текста текущего трека: время каталога ловит появление
+        // и удаление LRC, время самого файла — правку меток. Явно заданный текст
+        // (--lyrics или настройка lyrics) не перечитывается: он не часть живой
+        // папки, и подменять его на лету нельзя.
+        auto lyricsSignature = [&]() -> std::uint64_t {
+            if (loadedAudio.empty() || !configuredLyrics.empty()) return 0;
+            std::uint64_t stamp = 1469598103934665603ull;
+            auto mix = [&stamp](const fs::path& path) {
+                std::error_code code;
+                const auto time = fs::last_write_time(path, code);
+                if (code) return;
+                stamp = (stamp ^ static_cast<std::uint64_t>(time.time_since_epoch().count())) * 1099511628211ull;
+                const auto size = fs::file_size(path, code);
+                stamp = (stamp ^ (code ? 0ull : static_cast<std::uint64_t>(size))) * 1099511628211ull;
+            };
+            mix(defaultSynced);
+            // Каталог трека сторож нужен только когда трек лежит вне папки
+            // музыки: у самой папки свой сторож по составу, и лишний пересбор
+            // текста там ни к чему.
+            if (loadedAudio.parent_path() != musicDir) mix(loadedAudio.parent_path());
+            for (const wchar_t* extension : {L".lrc", L".txt"}) {
+                fs::path candidate = defaultSynced / loadedAudio.filename();
+                candidate.replace_extension(extension);
+                mix(candidate);
+            }
+            fs::path beside = loadedAudio;
+            beside.replace_extension(L".lrc");
+            mix(beside);
+            return stamp;
+        };
+
         // Открытие трека вместе с его текстом и сдвигом: один код нужен и при
         // запуске, и при переключении клавишами N/P.
         auto loadTrack = [&](int index, bool resumeSavedPosition) -> bool {
@@ -717,6 +761,7 @@ int main() {
                 // появится сам по событию Download.
                 player.close();
                 currentTrack = item.id;
+                loadedAudio.clear();
                 offsetKey.clear();
                 state.lyricsOffset = 0;
                 applyTrackView(index);
@@ -766,6 +811,7 @@ int main() {
             }
 
             currentTrack = path;
+            loadedAudio = audio;
             applyTrackView(index);
 
             // Сдвиг текста хранится по пути трека, поэтому у каждой записи он свой.
@@ -818,13 +864,20 @@ int main() {
             applyTrackView(-1);
             // Демо проверяет интерфейс, поэтому текст берётся у первого трека папки:
             // без него правая панель оставалась бы пустой.
-            loadLyricsFor(tracks.empty() ? fs::path{} : pathFromUtf8(tracks[0]));
+            loadedAudio = tracks.empty() ? fs::path{} : pathFromUtf8(tracks[0]);
+            loadLyricsFor(loadedAudio);
             logger.info("запущен демо-режим");
         } else if (!loadTrack(trackIndex, true)) {
             std::cerr << "Ошибка: " << state.notice << '\n'
                       << "Проверьте файл или запустите slmm.exe --demo.\n";
             return 1;
         }
+
+        // Живые папки: время последней проверки и подпись файлов текста. Подпись
+        // снимается сразу после открытия трека — иначе первый же кадр посчитал
+        // бы текст новым и перечитал его.
+        Clock::time_point lastWatch = Clock::now();
+        std::uint64_t lastLyricsSig = lyricsSignature();
 
         AsciiArt art;
         std::string artText;
@@ -1470,6 +1523,9 @@ int main() {
                     if (slmm::writeFileAtomic(target, slmm::writeLyrics(output), &writeError)) {
                         lyricsPath = target;
                         state.lyricsDirty = false;
+                        // Файл записан нами: отпечаток снимается сразу, иначе сторож
+                        // принял бы свою же запись за чужую правку и перечитал текст.
+                        lastLyricsSig = lyricsSignature();
                         if (bakedOffset != 0) {
                             lyrics = output;
                             state.lyricsOffset = 0;
@@ -1496,6 +1552,54 @@ int main() {
                 canvas.invalidate();
             }
             lastFrame = now;
+
+            // ------------------------------------------------------------------
+            // Живые папки: music и synced читаются заново без перезапуска
+            // ------------------------------------------------------------------
+            if (now - lastWatch >= std::chrono::milliseconds(kWatchIntervalMs)) {
+                lastWatch = now;
+
+                // Новый файл в папке музыки дописывается в очередь сразу, как при
+                // запуске: список треков и плашки [LRC] обновляются в том же кадре.
+                if (musicIsFolder) {
+                    const slmm::TrackList found = scanMusic(musicDir, logger, true);
+                    if (found != tracks) {
+                        tracks = found;
+                        const int added = addFolderTracks(tracks);
+                        if (added > 0) {
+                            lrcKnown.clear();
+                            refreshPlaylist();
+                            saveNow(true);
+                            state.notice = "Added " + std::to_string(added) +
+                                           (added == 1 ? " track from the music folder"
+                                                       : " tracks from the music folder");
+                            logger.info("живая папка: добавлено треков " + std::to_string(added));
+                        }
+                    }
+                }
+
+                // Текст текущего трека: появление, правка и удаление LRC видны по
+                // времени файлов. Позиция воспроизведения не трогается, поэтому
+                // подсветка сразу встаёт на строку текущего места, даже если трек
+                // давно играет с середины.
+                const std::uint64_t signature = lyricsSignature();
+                if (signature != lastLyricsSig) {
+                    // Незаписанные метки редактора важнее файла на диске: текст
+                    // перечитается, когда редактор закроется.
+                    if (!state.editMode && !state.lyricsDirty) {
+                        lastLyricsSig = signature;
+                        const fs::path previous = lyricsPath;
+                        loadLyricsFor(loadedAudio);
+                        lrcKnown.clear();
+                        refreshPlaylist();
+                        if (previous != lyricsPath) {
+                            state.notice = lyricsExist ? "Lyrics found and synced" : "Lyrics file removed";
+                        } else {
+                            state.notice = "Lyrics reloaded";
+                        }
+                    }
+                }
+            }
 
             if (saveEnabled && now - lastSave >= std::chrono::seconds(kSaveIntervalSec)) {
                 lastSave = now;

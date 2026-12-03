@@ -254,10 +254,12 @@ void renderLyrics(Canvas& canvas, const std::vector<LyricLine>& lines, const Are
     constexpr int kMaxLyricShift = 3;
     constexpr long long kLyricShiftMs = 160;
     if (cache.lyricActive != active) {
-        if (cache.lyricActive >= 0) {
-            // Сдвиг задаём самим числом клеток: направление перехода и держим
-            // дизайн-лимит в три клетки, дальше текст догоняет новое место.
-            cache.lyricShift = std::clamp((active - cache.lyricActive) * step, -kMaxLyricShift, kMaxLyricShift);
+        const int jump = cache.lyricActive >= 0 ? active - cache.lyricActive : 0;
+        // Сдвиг — только для соседней строки. Перемотка прыгает через десятки
+        // строк: доезжать некуда, текст встаёт на новое место сразу, иначе
+        // подсветка ползёт от старого места и врёт о том, что звучит.
+        if (jump == 1 || jump == -1) {
+            cache.lyricShift = std::clamp(jump * step, -kMaxLyricShift, kMaxLyricShift);
             cache.lyricShiftEnd = nowMs + kLyricShiftMs;
         } else {
             cache.lyricShift = 0;
@@ -341,12 +343,14 @@ void renderTrackLine(Canvas& canvas, const AppState& state, const Area& area) {
 
 // Нижняя строка: часы, полоса прогресса, остаток и громкость. Обе полосы
 // двухцветные, поэтому заполнение и остаток печатаются отдельными вызовами.
-void renderBars(Canvas& canvas, AudioPlayer& player, const Area& area, RenderCache& cache, BarStyle style) {
+// position приходит из общего замера кадра: часы, полоса и подсветка строки
+// считаются по одному числу, иначе они расходятся на границе строки текста.
+void renderBars(Canvas& canvas, AudioPlayer& player, const Area& area, RenderCache& cache, BarStyle style,
+                int position) {
     cache.seekArea = {};
     cache.volumeArea = {};
     if (area.empty()) return;
 
-    const int position = player.position();
     const int duration = player.duration();
     const int width = area.width();
 
@@ -1286,7 +1290,7 @@ void render(Canvas& canvas, AudioPlayer& player, const AsciiArt& art, const std:
     const Area barsRow = {layout.transport.bottom, layout.transport.bottom, layout.transport.left,
                           layout.transport.right};
     if (!layout.titleLine.empty()) renderTrackLine(canvas, state, layout.titleLine);
-    renderBars(canvas, player, barsRow, cache, state.barStyle);
+    renderBars(canvas, player, barsRow, cache, state.barStyle, position);
     renderFooter(canvas, state, layout.footer);
 
     const bool error = !player.message().empty();
